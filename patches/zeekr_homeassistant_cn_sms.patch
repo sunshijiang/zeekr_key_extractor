@@ -1,0 +1,342 @@
+diff --git a/custom_components/zeekr_ev/api_cn.py b/custom_components/zeekr_ev/api_cn.py
+new file mode 100644
+index 0000000..103a033
+--- /dev/null
++++ b/custom_components/zeekr_ev/api_cn.py
+@@ -0,0 +1,180 @@
++"""China SMS-code authentication helpers for the Zeekr integration."""
++
++from __future__ import annotations
++
++import base64
++import hashlib
++import hmac
++import json
++import time
++from dataclasses import dataclass
++from typing import Any
++from uuid import uuid4
++
++from aiohttp import ClientResponseError, ClientSession
++
++CN_API_BASE_URL = "https://api-gw-toc.zeekrlife.com"
++CN_SIGNATURE_VERSION = "2.1"
++
++
++class ZeekrChinaAuthError(Exception):
++    """Base error for Zeekr China authentication."""
++
++
++class ZeekrSmsCodeError(ZeekrChinaAuthError):
++    """Raised when a China SMS code is invalid or expired."""
++
++
++@dataclass(slots=True)
++class ChinaTokenSet:
++    """China auth token response."""
++
++    access_token: str
++    refresh_token: str
++    expires_in: int | None = None
++
++    @classmethod
++    def from_payload(cls, payload: dict[str, Any]) -> "ChinaTokenSet":
++        """Build a token set from known Zeekr China response shapes."""
++
++        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
++        token = data.get("token") if isinstance(data.get("token"), dict) else data
++
++        access_token = (
++            token.get("access_token")
++            or token.get("accessToken")
++            or token.get("access_token_value")
++        )
++        refresh_token = token.get("refresh_token") or token.get("refreshToken")
++        expires_in = token.get("expires_in") or token.get("expiresIn")
++
++        if not access_token or not refresh_token:
++            raise ZeekrChinaAuthError("China login response did not include tokens")
++
++        return cls(
++            access_token=access_token,
++            refresh_token=refresh_token,
++            expires_in=int(expires_in) if expires_in is not None else None,
++        )
++
++
++class ZeekrChinaApi:
++    """China-region SMS authentication client.
++
++    The upstream zeekr_ev_api package currently models the overseas password
++    flow. China accounts authenticate through the Zeekr Life API gateway with
++    phone-number SMS codes, so this local shim keeps CN auth isolated from the
++    existing EU/SEA/EM password path.
++    """
++
++    def __init__(
++        self,
++        session: ClientSession,
++        hmac_access_key: str,
++        hmac_secret_key: str,
++        base_url: str = CN_API_BASE_URL,
++    ) -> None:
++        """Initialize the China auth client."""
++
++        self._session = session
++        self._hmac_access_key = hmac_access_key
++        self._hmac_secret_key = hmac_secret_key.encode()
++        self._base_url = base_url.rstrip("/")
++
++    async def send_sms_code(self, phone_number: str) -> None:
++        """Request a login SMS code for a China-region phone number."""
++
++        payload = {"phoneNumber": phone_number, "bizType": "LOGIN"}
++        await self._request("POST", "/auth/sendSmsCode", payload)
++
++    async def login_by_sms(self, phone_number: str, sms_code: str) -> ChinaTokenSet:
++        """Exchange a China SMS login code for access and refresh tokens."""
++
++        payload = {"phoneNumber": phone_number, "smsCode": sms_code, "bizType": "LOGIN"}
++        response = await self._request("POST", "/auth/loginBySms", payload)
++        return ChinaTokenSet.from_payload(response)
++
++    async def refresh_token(self, refresh_token: str) -> ChinaTokenSet:
++        """Refresh China-region tokens."""
++
++        response = await self._request(
++            "POST",
++            "/auth/refreshToken",
++            {"refreshToken": refresh_token},
++        )
++        return ChinaTokenSet.from_payload(response)
++
++    async def _request(
++        self,
++        method: str,
++        path: str,
++        payload: dict[str, Any] | None = None,
++        access_token: str | None = None,
++    ) -> dict[str, Any]:
++        """Send a signed request to the China Zeekr Life gateway."""
++
++        body = _canonical_json(payload or {})
++        headers = self._signed_headers(method, path, body, access_token)
++
++        try:
++            async with self._session.request(
++                method,
++                f"{self._base_url}{path}",
++                data=body,
++                headers=headers,
++                timeout=30,
++            ) as resp:
++                resp.raise_for_status()
++                response = await resp.json(content_type=None)
++        except ClientResponseError as err:
++            if err.status in (400, 401, 403):
++                raise ZeekrSmsCodeError("invalid_or_expired_sms_code") from err
++            raise ZeekrChinaAuthError(f"China auth request failed: {err.status}") from err
++
++        code = response.get("code") or response.get("errCode") or response.get("errorCode")
++        if code not in (None, 0, "0", "000000", "success", "SUCCESS"):
++            message = str(response.get("message") or response.get("msg") or code)
++            lowered = message.lower()
++            if any(token in lowered for token in ("sms", "code", "验证码", "过期", "invalid")):
++                raise ZeekrSmsCodeError(message)
++            raise ZeekrChinaAuthError(message)
++
++        return response
++
++    def _signed_headers(
++        self,
++        method: str,
++        path: str,
++        body: str,
++        access_token: str | None,
++    ) -> dict[str, str]:
++        """Build Zeekr China API gateway HMAC headers."""
++
++        timestamp = str(int(time.time() * 1000))
++        nonce = uuid4().hex
++        body_hash = hashlib.sha256(body.encode()).hexdigest()
++        canonical = "\n".join(
++            [method.upper(), path, timestamp, nonce, self._hmac_access_key, body_hash]
++        )
++        signature = base64.b64encode(
++            hmac.new(self._hmac_secret_key, canonical.encode(), hashlib.sha256).digest()
++        ).decode()
++
++        headers = {
++            "Accept": "application/json",
++            "Content-Type": "application/json;charset=UTF-8",
++            "X-API-SIGNATURE-VERSION": CN_SIGNATURE_VERSION,
++            "X-HMAC-ACCESS-KEY": self._hmac_access_key,
++            "X-TIMESTAMP": timestamp,
++            "X-NONCE": nonce,
++            "X-SIGNATURE": signature,
++        }
++        if access_token:
++            headers["Authorization"] = f"Bearer {access_token}"
++        return headers
++
++
++def _canonical_json(payload: dict[str, Any]) -> str:
++    """Serialize request bodies consistently for signing."""
++
++    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+diff --git a/custom_components/zeekr_ev/config_flow_cn_reference.py b/custom_components/zeekr_ev/config_flow_cn_reference.py
+new file mode 100644
+index 0000000..7dde3c9
+--- /dev/null
++++ b/custom_components/zeekr_ev/config_flow_cn_reference.py
+@@ -0,0 +1,123 @@
++"""Reference config-flow changes for adding Zeekr China SMS login."""
++
++from __future__ import annotations
++
++import voluptuous as vol
++from homeassistant import config_entries
++from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
++from homeassistant.helpers.aiohttp_client import async_get_clientsession
++
++from .api_cn import ZeekrChinaApi, ZeekrChinaAuthError, ZeekrSmsCodeError
++from .const import DOMAIN
++
++CONF_REGION = "region"
++CONF_PHONE_NUMBER = "phone_number"
++CONF_SMS_CODE = "sms_code"
++CONF_HMAC_ACCESS_KEY = "hmac_access_key"
++CONF_HMAC_SECRET_KEY = "hmac_secret_key"
++REGION_CN = "CN"
++REGIONS = ["EU", "SEA", "EM", REGION_CN]
++
++
++def _base_secret_schema(defaults: dict | None = None) -> dict:
++    """Return common extracted-secret fields kept for every region."""
++
++    defaults = defaults or {}
++    return {
++        vol.Required(CONF_HMAC_ACCESS_KEY, default=defaults.get(CONF_HMAC_ACCESS_KEY, "")): str,
++        vol.Required(CONF_HMAC_SECRET_KEY, default=defaults.get(CONF_HMAC_SECRET_KEY, "")): str,
++        vol.Optional("password_public_key", default=defaults.get("password_public_key", "")): str,
++        vol.Optional("prod_secret", default=defaults.get("prod_secret", "")): str,
++        vol.Optional("vin_key", default=defaults.get("vin_key", "")): str,
++        vol.Optional("vin_iv", default=defaults.get("vin_iv", "")): str,
++        vol.Optional("vin", default=defaults.get("vin", "")): str,
++    }
++
++
++class ZeekrConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
++    """Handle a config flow for Zeekr EV."""
++
++    VERSION = 1
++
++    def __init__(self) -> None:
++        """Initialize flow state."""
++
++        self._region: str | None = None
++        self._user_input: dict | None = None
++
++    async def async_step_user(self, user_input=None):
++        """Choose account region before showing auth fields."""
++
++        if user_input is not None:
++            self._region = user_input[CONF_REGION]
++            if self._region == REGION_CN:
++                return await self.async_step_cn_sms()
++            return await self.async_step_overseas()
++
++        return self.async_show_form(
++            step_id="user",
++            data_schema=vol.Schema({vol.Required(CONF_REGION, default="EM"): vol.In(REGIONS)}),
++            errors={},
++        )
++
++    async def async_step_overseas(self, user_input=None):
++        """Configure existing overseas username/password authentication."""
++
++        defaults = self._user_input or {}
++        schema = vol.Schema(
++            {
++                vol.Required(CONF_USERNAME, default=defaults.get(CONF_USERNAME, "")): str,
++                vol.Required(CONF_PASSWORD): str,
++                **_base_secret_schema(defaults),
++            }
++        )
++        if user_input is not None:
++            data = {CONF_REGION: self._region, **user_input}
++            return self.async_create_entry(title=user_input[CONF_USERNAME], data=data)
++        return self.async_show_form(step_id="overseas", data_schema=schema, errors={})
++
++    async def async_step_cn_sms(self, user_input=None):
++        """Configure China phone/SMS authentication."""
++
++        errors: dict[str, str] = {}
++        defaults = self._user_input or {}
++        schema = vol.Schema(
++            {
++                vol.Required(CONF_PHONE_NUMBER, default=defaults.get(CONF_PHONE_NUMBER, "")): str,
++                vol.Optional(CONF_SMS_CODE, default=""): str,
++                **_base_secret_schema(defaults),
++            }
++        )
++
++        if user_input is not None:
++            self._user_input = user_input
++            china_api = ZeekrChinaApi(
++                async_get_clientsession(self.hass),
++                user_input[CONF_HMAC_ACCESS_KEY],
++                user_input[CONF_HMAC_SECRET_KEY],
++            )
++            try:
++                if not user_input.get(CONF_SMS_CODE):
++                    await china_api.send_sms_code(user_input[CONF_PHONE_NUMBER])
++                    errors["base"] = "sms_code_sent"
++                else:
++                    tokens = await china_api.login_by_sms(
++                        user_input[CONF_PHONE_NUMBER], user_input[CONF_SMS_CODE]
++                    )
++                    data = {
++                        CONF_REGION: REGION_CN,
++                        **user_input,
++                        "access_token": tokens.access_token,
++                        "refresh_token": tokens.refresh_token,
++                        "expires_in": tokens.expires_in,
++                    }
++                    title = user_input[CONF_PHONE_NUMBER]
++                    await self.async_set_unique_id(f"cn-{title}")
++                    self._abort_if_unique_id_configured()
++                    return self.async_create_entry(title=title, data=data)
++            except ZeekrSmsCodeError:
++                errors["base"] = "invalid_sms_code"
++            except ZeekrChinaAuthError:
++                errors["base"] = "cannot_connect"
++
++        return self.async_show_form(step_id="cn_sms", data_schema=schema, errors=errors)
+diff --git a/docs/china_sms_login.md b/docs/china_sms_login.md
+new file mode 100644
+index 0000000..55ef9c6
+--- /dev/null
++++ b/docs/china_sms_login.md
+@@ -0,0 +1,21 @@
++# China (CN) SMS-code login
++
++China-region Zeekr accounts do not expose a password-login entry point in the
++current Zeekr Life app. Select **CN** during setup to use the phone/SMS flow.
++
++1. Extract the China HMAC keys with `zeekr_key_extractor --region CN`.
++2. In Home Assistant, add the Zeekr integration and choose region **CN**.
++3. Enter the phone number and extracted secrets, leave **SMS verification code**
++   empty, then submit. The integration signs `POST /auth/sendSmsCode` against
++   `https://api-gw-toc.zeekrlife.com` with `X-API-SIGNATURE-VERSION: 2.1`.
++4. Enter the received SMS code and submit again. The integration exchanges the
++   code through `POST /auth/loginBySms` and stores the returned access and
++   refresh tokens.
++
++Overseas regions (**EU**, **SEA**, **EM**) continue to use the existing
++username/password login path.
++
++If the verification code is expired or incorrect, setup shows: "The verification
++code is invalid or expired. Request a new code and try again." If Zeekr logs out
++your mobile app after Home Assistant logs in, create a dedicated sub-account for
++Home Assistant and share the vehicle with that account.
